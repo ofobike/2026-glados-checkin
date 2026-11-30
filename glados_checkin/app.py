@@ -4265,8 +4265,41 @@ def send_notify_only():
     today = now_bjt().strftime("%Y-%m-%d")
     accounts = []            # 多账号汇总
     results = []             # 推送纯文本
-    checked_days = {}        # email -> 今日是否已在官网签到（据本地记录）
     all_ok = True
+    any_need_manual = False  # 任一账号今日未签到 -> 提醒手动签
+
+    def _has_sign_in_today(g):
+        """查 GLaDOS 服务端积分流水：今天有无正数入账（签到/观察入账）。
+
+        优于本地 checkin_dates 的原因：checkin_dates 只记录"脚本自动签到成功"的天，
+        手动在官网签到不会写入；而积分流水反映账号真实状态，手动/自动签到都能识别。
+        """
+        try:
+            today_bj = now_bjt()
+            for rec in getattr(g, "points_history_detail", []) or []:
+                ts = rec.get("time", rec.get("date", ""))
+                if isinstance(ts, str) and "T" in ts:
+                    try:
+                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        dt = dt.astimezone(BJT)
+                    except Exception:
+                        continue
+                    if dt.strftime("%Y-%m-%d") != today_bj.strftime("%Y-%m-%d"):
+                        continue
+                else:
+                    # 无可用日期字段则以"非负记录"仅按今天的积分变化做弱判断
+                    ds = str(ts or "")
+                    if ds and today_bj.strftime("%Y-%m-%d") not in ds:
+                        continue
+                try:
+                    change = int(float(str(rec.get("change", 0))))
+                except Exception:
+                    change = 0
+                if change > 0:
+                    return True
+        except Exception:
+            return False
+        return False
 
     for i, cookie in enumerate(cookies, 1):
         g = GLaDOS(cookie)
@@ -4288,19 +4321,18 @@ def send_notify_only():
             ok_read = False
             log(f"⚠️ 账号 {i}: 查询异常 {type(e).__name__}")
 
-        # 据本地记录判断今日是否已签到
-        dates_set = set(data.get("checkin_dates", {}).get(email, []))
-        signed_today = today in dates_set
-
-        # 未能在官网自动签到：只要读到了状态，一律算"需要提醒手动签"
-        # （本地 checkin_dates 只在旧自动签到成功时记录；Turnstile 时期不会更新）
-        need_manual = not signed_today
+        # 判定今日是否已在官网真实签到（依据服务端积分流水）
+        signed_today = _has_sign_in_today(g)
 
         if not ok_read:
             all_ok = False
             accounts.append({'email': email or f'账号{i}', 'points': points, 'days': days, 'ok': False})
             results.append(f"❌ {mask_email(email) if email else '账号'+str(i)} | 状态读取失败，请检查 Cookie / 网络")
+            any_need_manual = any_need_manual or True
             continue
+
+        if not signed_today:
+            any_need_manual = True
 
         icon = "✅" if signed_today else "🟠"
         accounts.append({'email': email, 'points': points, 'days': days, 'ok': signed_today})
@@ -4315,6 +4347,7 @@ def send_notify_only():
     if summary:
         text_content += summary
 
+    need_manual = any_need_manual
     # 直达链接（要人手动过 Turnstile 签到）
     sign_url = "https://glados.cloud/console/checkin"
     if need_manual:
