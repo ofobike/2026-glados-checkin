@@ -25,6 +25,14 @@ def run():
         from .app import diagnose_accounts, get_cookies
 
         _sys.exit(diagnose_accounts(get_cookies()))
+    elif run_mode in ("notify_only", "notify", "remind", "reminder_only"):
+        # 只读提醒（方案B）：不签到，仅查询积分/天数并推送提醒
+        # （附官网签到直达链接）。Turnstile 时期自动签到不可用，
+        # 机器只做"查状态 + 提醒人手动签"，不发签到请求。
+        import sys as _sys
+        from .app import send_notify_only
+
+        _sys.exit(send_notify_only())
     elif run_mode in ("heartbeat", "check_heartbeat"):
         from .app import send_heartbeat_check
 

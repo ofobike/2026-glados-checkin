@@ -4245,6 +4245,138 @@ def diagnose_accounts(cookies):
     return 0 if success_cnt == len(cookies) else 1
 
 
+def send_notify_only():
+    """只读提醒模式（方案B）：不签到，仅查询积分/天数。今日未签到时推送提醒（附签到直达链接）。
+
+    触发方式：RUN_MODE=notify_only。
+    背景：2026-11 起 GLaDOS 用 Cloudflare Turnstile 挡纯 API 自动签到，
+    自动签到已不可用。本模式只做机器擅长的部分（查状态 + 提醒人手动签），
+    绝不发签到请求，避免刷风控与浪费 Actions 时长。
+    """
+    log("🔍 只读提醒：仅查询积分/天数，不签到、不兑换")
+    cookies = get_cookies()
+    if not cookies:
+        send_alert("⚠️ GLaDOS 配置异常", "未配置 GLADOS_COOKIE，请检查 GitHub Secrets。")
+        return 1
+    if not log_user_agent_configuration():
+        return 1
+
+    data = load_data()
+    today = now_bjt().strftime("%Y-%m-%d")
+    accounts = []            # 多账号汇总
+    results = []             # 推送纯文本
+    checked_days = {}        # email -> 今日是否已在官网签到（据本地记录）
+    all_ok = True
+
+    for i, cookie in enumerate(cookies, 1):
+        g = GLaDOS(cookie)
+        email = ""
+        points = "0"
+        days = "?"
+        ok_read = True
+        # 只读查询，不发签到请求
+        try:
+            if g.get_status():
+                email = g.email
+                days = g.left_days
+            else:
+                ok_read = False
+                log(f"⚠️ 账号 {i}: 获取状态失败")
+            g.get_points()
+            points = g.points
+        except Exception as e:
+            ok_read = False
+            log(f"⚠️ 账号 {i}: 查询异常 {type(e).__name__}")
+
+        # 据本地记录判断今日是否已签到
+        dates_set = set(data.get("checkin_dates", {}).get(email, []))
+        signed_today = today in dates_set
+
+        # 未能在官网自动签到：只要读到了状态，一律算"需要提醒手动签"
+        # （本地 checkin_dates 只在旧自动签到成功时记录；Turnstile 时期不会更新）
+        need_manual = not signed_today
+
+        if not ok_read:
+            all_ok = False
+            accounts.append({'email': email or f'账号{i}', 'points': points, 'days': days, 'ok': False})
+            results.append(f"❌ {mask_email(email) if email else '账号'+str(i)} | 状态读取失败，请检查 Cookie / 网络")
+            continue
+
+        icon = "✅" if signed_today else "🟠"
+        accounts.append({'email': email, 'points': points, 'days': days, 'ok': signed_today})
+        if signed_today:
+            results.append(f"{icon} {mask_email(email)} | 今日已签到 ✓ | 积分:{points} | 天数:{days}")
+        else:
+            results.append(f"{icon} {mask_email(email)} | 今日未签到 | 积分:{points} | 天数:{days}")
+
+    # 汇总
+    summary = format_summary(accounts)
+    text_content = "\n".join(results)
+    if summary:
+        text_content += summary
+
+    # 直达链接（要人手动过 Turnstile 签到）
+    sign_url = "https://glados.cloud/console/checkin"
+    if need_manual:
+        text_content += (
+            "\n\n━━━━━━ 📌 请手动签到 ━━━━━━\n"
+            "自动签到已被 Cloudflare 人机验证拦截，请点击下方链接在官网完成签到：\n"
+            f"{sign_url}\n"
+            "（网页签到时会要求做人机验证，人手一过即可入账）"
+        )
+    else:
+        text_content += (
+            "\n\n━━━━━━ 📌 今日状态 ━━━━━━\n"
+            "今日已签到，无需操作。"
+        )
+
+    # 多渠道推送
+    title = f"GLaDOS 签到提醒: {'已签' if not need_manual else '待签到'} {len(accounts) and '·' or ''}"
+    sent = 0
+    tg_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    tg_chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    sc_key = os.environ.get("SEND_KEY")
+    ding_token = os.environ.get("DINGTALK_TOKEN")
+    pp_token = os.environ.get("PUSHPLUS_TOKEN")
+    bark_key = os.environ.get("BARK_KEY")
+
+    if tg_token and tg_chat_id:
+        if telegram_push(tg_token, tg_chat_id, title, text_content):
+            sent += 1
+    if sc_key:
+        if serverchan(sc_key, title, text_content):
+            sent += 1
+    if ding_token:
+        if dingtalk(ding_token, title, text_content):
+            sent += 1
+    if pp_token:
+        if pushplus_push(pp_token, title, text_content):
+            sent += 1
+    if bark_key:
+        # Bark 用事件推送，默认 url 即签到页；也支持快捷指令
+        if bark_event_push(
+            bark_key,
+            title,
+            text_content,
+            level=env_text("NOTIFY_ONLY_BARK_LEVEL", "timeSensitive"),
+            sound=env_text("NOTIFY_ONLY_BARK_SOUND", "bell"),
+            group_suffix="签到提醒",
+            url=bark_url_or_shortcut(
+                "NOTIFY_ONLY_BARK_URL",
+                "NOTIFY",
+                "https://glados.cloud/console/checkin",
+            ),
+            copy_text=None,
+        ):
+            sent += 1
+
+    if sent:
+        log(f"📱 推送状态: 成功 {sent} 个渠道")
+    else:
+        log("⚠️ 未配置任何推送渠道，本次仅完成只读查询")
+    return 0 if all_ok and need_manual is not None else 1
+
+
 def main():
     log("🚀 2026 GLaDOS Checkin Starting...")
     cookies = get_cookies()
