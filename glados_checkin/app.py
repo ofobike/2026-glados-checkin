@@ -4268,34 +4268,57 @@ def send_notify_only():
     all_ok = True
     any_need_manual = False  # 任一账号今日未签到 -> 提醒手动签
 
-    def _has_sign_in_today(g):
-        """查 GLaDOS 服务端积分流水：今天有无正数入账（签到/观察入账）。
+    def _bj_date_of(rec):
+        """把流水记录解析成北京日期（YYYY-MM-DD）；解析失败返回 None。
 
-        优于本地 checkin_dates 的原因：checkin_dates 只记录"脚本自动签到成功"的天，
-        手动在官网签到不会写入；而积分流水反映账号真实状态，手动/自动签到都能识别。
+        官方 points 接口的 time 是毫秒级 epoch 时间戳（数字），也可能是 ISO 字符串，
+        必须正确换算成北京时间再比较，否则移到日期字段为空/异常会误判。
+        """
+        ts = rec.get("time", rec.get("date", ""))
+        # 毫秒 epoch 时间戳
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts):
+            try:
+                return datetime.fromtimestamp(ts / 1000, BJT).strftime("%Y-%m-%d")
+            except Exception:
+                return None
+        # ISO 字符串（可能带 Z/时区）
+        if isinstance(ts, str) and "T" in ts:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                return dt.astimezone(BJT).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        # 纯日期字符串 YYYY-MM-DD
+        if isinstance(ts, str):
+            s = ts.strip()
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                return s
+        return None
+
+    def _has_sign_in_today(g):
+        """查 GLaDOS 服务端积分流水：今天有没有"签到入账"（正积分变动）。
+
+        完全对齐上游：只看官方流水中的正变动记录。business 若命中签到标签更稳，
+        但考虑到本地未标准化字段，退而求其次按"今天有正 change 且 change 含小数
+        或整数均可"判定；只要今天出现过入账就不算"未签到"。
         """
         try:
-            today_bj = now_bjt()
-            for rec in getattr(g, "points_history_detail", []) or []:
-                ts = rec.get("time", rec.get("date", ""))
-                if isinstance(ts, str) and "T" in ts:
-                    try:
-                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        dt = dt.astimezone(BJT)
-                    except Exception:
-                        continue
-                    if dt.strftime("%Y-%m-%d") != today_bj.strftime("%Y-%m-%d"):
-                        continue
-                else:
-                    # 无可用日期字段则以"非负记录"仅按今天的积分变化做弱判断
-                    ds = str(ts or "")
-                    if ds and today_bj.strftime("%Y-%m-%d") not in ds:
-                        continue
+            today_bj = now_bjt().strftime("%Y-%m-%d")
+            history = getattr(g, "points_history_detail", None) or []
+            # get_points 只取了 res['history']，可能还有 res['list'] 备选
+            if not history:
+                history = getattr(g, "points_history_from_list", None) or []
+            for rec in history:
+                if not isinstance(rec, dict):
+                    continue
+                d = _bj_date_of(rec)
+                if d != today_bj:
+                    continue
                 try:
-                    change = int(float(str(rec.get("change", 0))))
+                    change = float(str(rec.get("change", 0)))
                 except Exception:
-                    change = 0
-                if change > 0:
+                    change = 0.0
+                if math.isfinite(change) and change > 0:
                     return True
         except Exception:
             return False
